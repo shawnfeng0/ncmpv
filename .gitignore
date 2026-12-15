@@ -1,0 +1,12 @@
+/ncmpv
+bin/
+dist/
+coverage.txt
+*.test
+*.out
+.DS_Store
+.idea/
+.vscode/
+go.work
+go.work.sum
+__debug*
