@@ -325,8 +325,8 @@ func (d *Daemon) handlePlayQueueLocked(raw json.RawMessage) Response {
 }
 
 // playAtOrAfterLocked starts the first playable song at or after start,
-// wrapping around the queue. This keeps whole-playlist playback usable when
-// the first few tracks are VIP-only or region restricted.
+// wrapping around the queue. Candidate URLs are resolved in batches so
+// skipping copyright/VIP restricted tracks only takes a single HTTP call.
 func (d *Daemon) playAtOrAfterLocked(start int) error {
 	n := len(d.state.Queue)
 	if n == 0 {
@@ -335,27 +335,89 @@ func (d *Daemon) playAtOrAfterLocked(start int) error {
 	if start < 0 {
 		start = 0
 	}
-	cfg, _ := config.Load()
-	var lastErr error
+	candidates := make([]int, n)
 	for i := 0; i < n; i++ {
-		idx := (start + i) % n
+		candidates[i] = (start + i) % n
+	}
+	return d.playFirstPlayableLocked(candidates)
+}
+
+func (d *Daemon) playFirstPlayableLocked(candidates []int) error {
+	if len(candidates) == 0 || len(d.state.Queue) == 0 {
+		return errors.New("播放队列为空")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	var filtered []int
+	var lastErr error
+	for _, idx := range candidates {
+		if idx < 0 || idx >= len(d.state.Queue) {
+			continue
+		}
 		song := d.state.Queue[idx]
 		// Without a login, VIP-only tracks (fee == 1) cannot be played.
-		if cfg != nil && !cfg.HasLogin() && song.Fee == 1 {
+		if !cfg.HasLogin() && song.Fee == 1 {
 			lastErr = fmt.Errorf("%s 需要 VIP 或登录", song.Label())
 			continue
 		}
-		if err := d.playIndexLocked(idx); err == nil {
-			return nil
-		} else {
+		filtered = append(filtered, idx)
+	}
+	if len(filtered) == 0 {
+		if lastErr == nil {
+			lastErr = errors.New("没有可播放的歌曲")
+		}
+		return fmt.Errorf("队列中的歌曲都无法播放: %w", lastErr)
+	}
+
+	ac, err := api.New(cfg)
+	if err != nil {
+		return err
+	}
+
+	const batchSize = 30
+	for start := 0; start < len(filtered); start += batchSize {
+		end := start + batchSize
+		if end > len(filtered) {
+			end = len(filtered)
+		}
+		chunk := filtered[start:end]
+		ids := make([]int64, len(chunk))
+		for i, idx := range chunk {
+			ids[i] = d.state.Queue[idx].ID
+		}
+		urls, err := ac.SongURLs(ids, cfg.Quality)
+		if err != nil {
 			lastErr = err
-			d.logger.Printf("skip %d: %v", idx, err)
+			continue
+		}
+		for _, idx := range chunk {
+			song := d.state.Queue[idx]
+			su, ok := urls[song.ID]
+			if !ok || su.URL == "" {
+				lastErr = fmt.Errorf("无法获取播放地址（%s）", song.Label())
+				d.logf("skip %d: %s (copyright/VIP unavailable)", idx, song.Label())
+				continue
+			}
+			if err := d.startTrackLocked(idx, cfg, su); err != nil {
+				lastErr = err
+				d.logf("skip %d: %v", idx, err)
+				continue
+			}
+			return nil
 		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("没有可播放的歌曲")
 	}
 	return fmt.Errorf("队列中的歌曲都无法播放: %w", lastErr)
+}
+
+func (d *Daemon) logf(format string, args ...any) {
+	if d.logger != nil {
+		d.logger.Printf(format, args...)
+	}
 }
 
 type enqueueArgs struct {
@@ -639,16 +701,21 @@ func (d *Daemon) playIndexLocked(i int) error {
 	if err != nil {
 		return err
 	}
-	client, err := api.New(cfg)
+	ac, err := api.New(cfg)
 	if err != nil {
 		return err
 	}
-	songURL, err := client.SongURL(song.ID, cfg.Quality)
+	songURL, err := ac.SongURL(song.ID, cfg.Quality)
 	if err != nil {
 		return fmt.Errorf("获取播放地址失败（%s）: %w", song.Label(), err)
 	}
+	return d.startTrackLocked(i, cfg, songURL)
+}
+
+func (d *Daemon) startTrackLocked(i int, cfg *config.Config, songURL api.SongURL) error {
+	song := d.state.Queue[i]
 	if songURL.Trial {
-		d.logger.Printf("warning: only a trial stream is available for %q", song.Label())
+		d.logf("warning: only a trial stream is available for %q", song.Label())
 	}
 
 	p, err := d.ensurePlayerLocked(cfg)
@@ -675,7 +742,7 @@ func (d *Daemon) playIndexLocked(i int) error {
 	d.state.Paused = false
 	d.loadAt = time.Now()
 	d.saveStateLocked()
-	d.logger.Printf("playing [%d/%d] %s (%s)", i+1, len(d.state.Queue), song.Label(), songURL.Level)
+	d.logf("playing [%d/%d] %s (%s)", i+1, len(d.state.Queue), song.Label(), songURL.Level)
 	return nil
 }
 
@@ -695,22 +762,27 @@ func (d *Daemon) ensurePlayerLocked(cfg *config.Config) (*mpv.Player, error) {
 	return p, nil
 }
 
-// advanceLocked moves by delta and plays the next valid song.
+// advanceLocked moves by delta and plays the next valid song using batch URL
+// resolution so consecutive restricted tracks are skipped in a single call.
 func (d *Daemon) advanceLocked(delta int, auto bool) error {
 	n := len(d.state.Queue)
 	if n == 0 {
 		return errors.New("播放队列为空")
 	}
-	idx := d.state.Index + delta
 	if d.state.Shuffle && n > 1 {
-		for {
-			next := rand.Intn(n)
-			if next != d.state.Index {
-				idx = next
-				break
+		perm := rand.Perm(n)
+		candidates := make([]int, 0, n)
+		for _, idx := range perm {
+			if idx != d.state.Index {
+				candidates = append(candidates, idx)
 			}
 		}
-	} else if idx >= n {
+		candidates = append(candidates, d.state.Index)
+		return d.playFirstPlayableLocked(candidates)
+	}
+
+	idx := d.state.Index + delta
+	if idx >= n {
 		if auto && d.state.Repeat != "all" {
 			d.state.Playing = false
 			d.state.Paused = false
@@ -724,24 +796,16 @@ func (d *Daemon) advanceLocked(delta int, auto bool) error {
 	} else if idx < 0 {
 		idx = n - 1
 	}
-	lastErr := error(nil)
-	for tries := 0; tries < n; tries++ {
-		if err := d.playIndexLocked(idx); err == nil {
-			return nil
-		} else {
-			lastErr = err
-			d.logger.Printf("skip %d: %v", idx, err)
-		}
-		if d.state.Shuffle && n > 1 {
-			idx = rand.Intn(n)
-		} else {
-			idx++
-			if idx >= n {
-				idx = 0
-			}
-		}
+
+	step := 1
+	if delta < 0 {
+		step = -1
 	}
-	return fmt.Errorf("队列中的歌曲都无法播放: %w", lastErr)
+	candidates := make([]int, n)
+	for i := 0; i < n; i++ {
+		candidates[i] = ((idx+i*step)%n + n) % n
+	}
+	return d.playFirstPlayableLocked(candidates)
 }
 
 // autoAdvanceLocked is called when mpv reports end of file.

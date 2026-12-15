@@ -123,7 +123,7 @@ func Start(mpvPath, sock string, volume int) (*Player, error) {
 		} else {
 			lastErr = err
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 
 	_ = cmd.Process.Kill()

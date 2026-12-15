@@ -465,65 +465,87 @@ type SongURL struct {
 	Trial bool
 }
 
-var qualityFallback = map[string][]string{
-	"standard": {"standard"},
-	"higher":   {"higher", "standard"},
-	"exhigh":   {"exhigh", "higher", "standard"},
-	"lossless": {"lossless", "exhigh", "higher", "standard"},
-	"hires":    {"hires", "lossless", "exhigh", "higher", "standard"},
-	"jymaster": {"jymaster", "hires", "lossless", "exhigh", "higher", "standard"},
+// SongURL resolves a playable URL for a single track. NetEase's v1 endpoint
+// automatically downgrades to the highest available level, so we only retry
+// with "standard" if the server returned HTTP/code 200 with an empty URL.
+func (c *Client) SongURL(id int64, quality string) (SongURL, error) {
+	if !config.ValidQuality(quality) {
+		quality = "exhigh"
+	}
+	urls, codes, err := c.songURLsRaw([]int64{id}, quality)
+	if err != nil {
+		return SongURL{}, err
+	}
+	if u, ok := urls[id]; ok {
+		return u, nil
+	}
+	// Only fall back to standard if NetEase didn't explicitly reject the track
+	// (e.g. code -110 copyright / 404 unavailable).
+	if code := codes[id]; (code == 0 || code == 200) && quality != "standard" {
+		if fbURLs, _, fbErr := c.songURLsRaw([]int64{id}, "standard"); fbErr == nil {
+			if u, ok := fbURLs[id]; ok {
+				return u, nil
+			}
+		}
+	}
+	if !c.cfg.HasLogin() {
+		return SongURL{}, errors.New("无法获取播放地址：该歌曲可能需要 VIP，请先登录")
+	}
+	return SongURL{}, errors.New("无法获取播放地址：该歌曲可能因版权或 VIP 限制不可播放")
 }
 
-// SongURL resolves a playable URL, falling back to lower quality levels.
-func (c *Client) SongURL(id int64, quality string) (SongURL, error) {
-	levels, ok := qualityFallback[quality]
-	if !ok {
-		levels = qualityFallback["exhigh"]
+// SongURLs resolves playable URLs for a batch of song IDs in a single request.
+func (c *Client) SongURLs(ids []int64, quality string) (map[int64]SongURL, error) {
+	if len(ids) == 0 {
+		return map[int64]SongURL{}, nil
 	}
-	var lastErr error
-	for _, level := range levels {
-		svc := service.SongUrlV1Service{
-			ID:    strconv.FormatInt(id, 10),
-			Level: service.SongQualityLevel(level),
-		}
-		code, body, err := svc.SongUrl()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		var resp struct {
-			Data []struct {
-				URL           string          `json:"url"`
-				Level         string          `json:"level"`
-				Code          int             `json:"code"`
-				FreeTrialInfo json.RawMessage `json:"freeTrialInfo"`
-			} `json:"data"`
-		}
-		if err := parse(code, body, &resp); err != nil {
-			lastErr = err
-			continue
-		}
-		if len(resp.Data) == 0 {
-			continue
-		}
-		item := resp.Data[0]
+	if !config.ValidQuality(quality) {
+		quality = "exhigh"
+	}
+	urls, _, err := c.songURLsRaw(ids, quality)
+	return urls, err
+}
+
+func (c *Client) songURLsRaw(ids []int64, quality string) (map[int64]SongURL, map[int64]int, error) {
+	strs := make([]string, len(ids))
+	for i, id := range ids {
+		strs[i] = strconv.FormatInt(id, 10)
+	}
+	svc := service.SongUrlV1Service{
+		ID:    strings.Join(strs, ","),
+		Level: service.SongQualityLevel(quality),
+	}
+	code, body, err := svc.SongUrl()
+	if err != nil {
+		return nil, nil, err
+	}
+	var resp struct {
+		Data []struct {
+			ID            int64           `json:"id"`
+			URL           string          `json:"url"`
+			Level         string          `json:"level"`
+			Code          int             `json:"code"`
+			FreeTrialInfo json.RawMessage `json:"freeTrialInfo"`
+		} `json:"data"`
+	}
+	if err := parse(code, body, &resp); err != nil {
+		return nil, nil, err
+	}
+	urls := make(map[int64]SongURL, len(resp.Data))
+	codes := make(map[int64]int, len(resp.Data))
+	for _, item := range resp.Data {
+		codes[item.ID] = item.Code
 		if item.URL == "" {
 			continue
 		}
 		trial := len(item.FreeTrialInfo) > 0 && string(item.FreeTrialInfo) != "null"
 		lvl := item.Level
 		if lvl == "" {
-			lvl = level
+			lvl = quality
 		}
-		return SongURL{URL: item.URL, Level: lvl, Trial: trial}, nil
+		urls[item.ID] = SongURL{URL: item.URL, Level: lvl, Trial: trial}
 	}
-	if lastErr != nil {
-		return SongURL{}, lastErr
-	}
-	if !c.cfg.HasLogin() {
-		return SongURL{}, errors.New("无法获取播放地址：该歌曲可能需要 VIP，请先登录")
-	}
-	return SongURL{}, errors.New("无法获取播放地址：该歌曲可能因版权或 VIP 限制不可播放")
+	return urls, codes, nil
 }
 
 // Lyrics returns the original and translated lyrics of a song.
