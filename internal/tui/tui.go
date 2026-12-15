@@ -105,6 +105,7 @@ type Model struct {
 	playlistsLoaded  bool
 	playlistsLoading bool
 	playlistsErr     error
+	accountLoading   bool
 	dailyLoaded      bool
 	dailyLoading     bool
 	dailyErr         error
@@ -190,7 +191,8 @@ func New(cfg *config.Config, ac *api.Client) Model {
 		tabIdx:           0,
 		songsReturn:      viewPlaylists,
 		helpReturn:       viewPlaylists,
-		playlistsLoading: cfg.HasLogin(),
+		playlistsLoading: cfg.HasLogin() && cfg.UserID > 0,
+		accountLoading:   cfg.HasLogin(),
 		statusBusy:       true,
 		status: model.Status{
 			Volume:  cfg.Volume,
@@ -367,6 +369,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case accountMsg:
+		m.accountLoading = false
 		if msg.err != nil {
 			if !m.playlistsLoaded {
 				m.playlistsLoading = false
@@ -471,12 +474,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.dailyLoaded = false
 			m.fmLoaded = false
 			m.playlistsLoaded = false
+			m.playlistsLoading = false
 			if cfg.HasLogin() {
-				m.playlistsLoading = true
 				m.playlistsErr = nil
+				m.accountLoading = true
 				cmds = append(cmds, loadAccount(m.api))
 			} else {
-				m.playlistsLoading = false
+				m.accountLoading = false
 			}
 		}
 		m.setNotice("登录完成", false)
@@ -1079,12 +1083,15 @@ func (m *Model) enterView() tea.Cmd {
 			return nil
 		}
 		if !m.playlistsLoaded && !m.playlistsLoading {
-			m.playlistsLoading = true
 			m.playlistsErr = nil
 			if m.user != nil && m.user.ID > 0 {
+				m.playlistsLoading = true
 				return loadUserPlaylists(m.api, m.user.ID)
 			}
-			return loadAccount(m.api)
+			if !m.accountLoading {
+				m.accountLoading = true
+				return loadAccount(m.api)
+			}
 		}
 	case viewQueue:
 		if !m.queueLoading {
@@ -1122,12 +1129,14 @@ func (m *Model) refresh() tea.Cmd {
 		if !m.cfg.HasLogin() {
 			return m.fail("请先按 L 登录")
 		}
-		m.playlistsLoading = true
 		m.playlistsErr = nil
 		m.playlistsLoaded = false
 		if m.user != nil && m.user.ID > 0 {
+			m.playlistsLoading = true
 			return loadUserPlaylists(m.api, m.user.ID)
 		}
+		m.playlistsLoading = false
+		m.accountLoading = true
 		return loadAccount(m.api)
 	case viewSongs:
 		if m.songsPlaylistID == 0 {
@@ -1445,7 +1454,7 @@ func (m Model) bodyLines(h int) []string {
 		if !m.cfg.HasLogin() {
 			return m.loginRequiredBody("我的歌单", h)
 		}
-		return m.listBody("我的歌单（d 删除自建歌单）", &m.playlists, m.playlistsLoading, m.playlistsErr, h)
+		return m.listBody("我的歌单（d 删除自建歌单）", &m.playlists, m.playlistsLoading || m.accountLoading, m.playlistsErr, h)
 	case viewDaily:
 		if !m.cfg.HasLogin() {
 			return m.loginRequiredBody("每日推荐", h)

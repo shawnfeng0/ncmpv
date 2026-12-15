@@ -27,12 +27,37 @@ func TestUnloggedInDoesNotSpinForever(t *testing.T) {
 	m.ready = true
 	m.width = 100
 	m.height = 30
-	if m.playlistsLoading {
-		t.Fatal("playlistsLoading should be false when not logged in")
+	if m.playlistsLoading || m.accountLoading {
+		t.Fatal("playlistsLoading/accountLoading should be false when not logged in")
 	}
 	view := m.View()
 	if !strings.Contains(view, "未登录") {
 		t.Fatalf("expected login prompt when unlogged in, got:\n%s", view)
+	}
+}
+
+func TestFirstRunWithoutCachedUIDLoadsPlaylists(t *testing.T) {
+	t.Setenv("NCMPV_CONFIG_DIR", t.TempDir())
+	// Logged in with cookie, but UserID is not cached yet (0).
+	cfg := &config.Config{Volume: 80, Quality: "exhigh", Cookies: map[string]string{"MUSIC_U": "tok"}}
+	m := New(cfg, nil)
+	if m.playlistsLoading {
+		t.Fatal("playlistsLoading must be false while waiting for Account() to resolve UID")
+	}
+	if !m.accountLoading {
+		t.Fatal("accountLoading should be true when logged in")
+	}
+
+	got, cmd := m.Update(accountMsg{user: &model.User{ID: 42, Nickname: "Alice"}})
+	mm := got.(Model)
+	if mm.accountLoading {
+		t.Fatal("accountLoading should clear after accountMsg")
+	}
+	if !mm.playlistsLoading || cmd == nil {
+		t.Fatalf("expected loadUserPlaylists to be dispatched on accountMsg, playlistsLoading=%v cmd=%v", mm.playlistsLoading, cmd != nil)
+	}
+	if cfg.UserID != 42 || cfg.Nickname != "Alice" {
+		t.Fatalf("expected cached user metadata in config, got uid=%d nick=%q", cfg.UserID, cfg.Nickname)
 	}
 }
 
