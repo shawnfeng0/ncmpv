@@ -52,19 +52,23 @@ type confirmKind int
 
 const (
 	confirmDeletePlaylist confirmKind = iota + 1
+	confirmDeletePlaylistTrack
 	confirmClearQueue
 )
 
 type confirmPrompt struct {
-	kind  confirmKind
-	id    int64
-	label string
+	kind       confirmKind
+	id         int64
+	playlistID int64
+	label      string
 }
 
 func (c confirmPrompt) text() string {
 	switch c.kind {
 	case confirmDeletePlaylist:
 		return fmt.Sprintf("确认删除歌单「%s」？[y 确认 / n 或 Esc 取消]", c.label)
+	case confirmDeletePlaylistTrack:
+		return fmt.Sprintf("确认从歌单移除「%s」？[y 确认 / n 或 Esc 取消]", c.label)
 	case confirmClearQueue:
 		return "确认清空播放队列？[y 确认 / n 或 Esc 取消]"
 	default:
@@ -80,11 +84,16 @@ type Model struct {
 	width, height int
 	ready         bool
 
-	view        viewKind
-	tabIdx      int
-	songsReturn viewKind
-	helpReturn  viewKind
-	songsTitle  string
+	view                  viewKind
+	tabIdx                int
+	songsReturn           viewKind
+	helpReturn            viewKind
+	songsTitle            string
+	songsRawTitle         string
+	songsPlaylistID       int64
+	songsPlaylistEditable bool
+	songsPlaylistIsFav    bool
+	songsCache            map[int64][]model.Song
 
 	playlists list
 	daily     list
@@ -167,6 +176,11 @@ func New(cfg *config.Config, ac *api.Client) Model {
 	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
 	sp.Style = lipgloss.NewStyle().Foreground(colorAccent)
 
+	var cachedUser *model.User
+	if cfg.HasLogin() && cfg.UserID > 0 {
+		cachedUser = &model.User{ID: cfg.UserID, Nickname: cfg.Nickname}
+	}
+
 	return Model{
 		cfg:              cfg,
 		api:              ac,
@@ -177,16 +191,17 @@ func New(cfg *config.Config, ac *api.Client) Model {
 		songsReturn:      viewPlaylists,
 		helpReturn:       viewPlaylists,
 		playlistsLoading: cfg.HasLogin(),
-		ranksLoading:     true,
 		statusBusy:       true,
 		status: model.Status{
 			Volume:  cfg.Volume,
 			Repeat:  "off",
 			Quality: cfg.Quality,
 		},
-		likedIDs: map[int64]bool{},
-		search:   ti,
-		spinner:  sp,
+		user:       cachedUser,
+		likedIDs:   map[int64]bool{},
+		songsCache: map[int64][]model.Song{},
+		search:     ti,
+		spinner:    sp,
 	}
 }
 
@@ -195,10 +210,19 @@ func (m Model) Init() tea.Cmd {
 		m.spinner.Tick,
 		tickCmd(),
 		loadStatus(),
-		loadRanks(m.api),
 	}
 	if m.cfg.HasLogin() {
-		cmds = append(cmds, loadAccount(m.api))
+		if m.cfg.UserID > 0 {
+			// Load user playlists immediately using cached UID without waiting
+			// for an Account() round-trip; refresh account & liked IDs in parallel.
+			cmds = append(cmds,
+				loadUserPlaylists(m.api, m.cfg.UserID),
+				loadLikedIDs(m.api, m.cfg.UserID),
+				loadAccount(m.api),
+			)
+		} else {
+			cmds = append(cmds, loadAccount(m.api))
+		}
 	}
 	return tea.Batch(cmds...)
 }
@@ -246,7 +270,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.songsErr = nil
 			m.songs.setItems(songItems(msg.songs))
+			m.songsRawTitle = msg.title
 			m.songsTitle = fmt.Sprintf("%s（%d 首）", msg.title, len(msg.songs))
+			if msg.playlistID > 0 {
+				if m.songsCache == nil {
+					m.songsCache = map[int64][]model.Song{}
+				}
+				m.songsCache[msg.playlistID] = append([]model.Song(nil), msg.songs...)
+			}
 		}
 
 	case dailyMsg:
@@ -337,18 +368,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case accountMsg:
 		if msg.err != nil {
-			m.playlistsLoading = false
-			m.playlistsErr = msg.err
+			if !m.playlistsLoaded {
+				m.playlistsLoading = false
+				m.playlistsErr = msg.err
+			}
 			break
 		}
 		if msg.user != nil {
 			m.user = msg.user
-			if !m.playlistsLoaded {
+			if m.cfg != nil && (m.cfg.UserID != msg.user.ID || m.cfg.Nickname != msg.user.Nickname) {
+				m.cfg.UserID = msg.user.ID
+				m.cfg.Nickname = msg.user.Nickname
+				_ = m.cfg.Save()
+			}
+			if !m.playlistsLoaded && !m.playlistsLoading {
 				m.playlistsLoading = true
 				m.playlistsErr = nil
 				cmds = append(cmds, loadUserPlaylists(m.api, msg.user.ID))
 			}
-			cmds = append(cmds, loadLikedIDs(m.api, msg.user.ID))
+			if len(m.likedIDs) == 0 {
+				cmds = append(cmds, loadLikedIDs(m.api, msg.user.ID))
+			}
 		}
 
 	case likeMsg:
@@ -371,11 +411,45 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.fail("删除歌单失败: "+clean(msg.err.Error())))
 		} else {
 			m.setNotice(msg.text, false)
+			delete(m.songsCache, msg.plID)
 			m.playlistsLoaded = false
 			if m.user != nil {
 				m.playlistsLoading = true
 				cmds = append(cmds, loadUserPlaylists(m.api, m.user.ID))
 			}
+		}
+
+	case deletePlaylistTrackMsg:
+		if msg.err != nil {
+			cmds = append(cmds, m.fail("移除歌曲失败: "+clean(msg.err.Error())))
+		} else {
+			m.setNotice(msg.text, false)
+			if m.songsPlaylistID == msg.playlistID {
+				filtered := make([]item, 0, len(m.songs.items))
+				for _, it := range m.songs.items {
+					if it.song != nil && it.song.ID == msg.songID {
+						continue
+					}
+					filtered = append(filtered, it)
+				}
+				cur := m.songs.cursor
+				m.songs.items = filtered
+				if cur >= len(filtered) && len(filtered) > 0 {
+					m.songs.cursor = len(filtered) - 1
+				} else if len(filtered) == 0 {
+					m.songs.cursor = 0
+				}
+				m.songsTitle = fmt.Sprintf("%s（%d 首）", m.songsRawTitle, len(filtered))
+				if m.songsCache != nil {
+					m.songsCache[msg.playlistID] = m.songs.songsOf()
+				}
+				if m.songsPlaylistIsFav {
+					delete(m.likedIDs, msg.songID)
+				}
+			} else {
+				delete(m.songsCache, msg.playlistID)
+			}
+			m.playlistsLoaded = false
 		}
 
 	case loginDoneMsg:
@@ -385,11 +459,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if cfg, err := config.Load(); err == nil {
 			m.cfg = cfg
-			if ac, err := api.New(cfg); err == nil {
+			apiMu.Lock()
+			ac, err := api.New(cfg)
+			apiMu.Unlock()
+			if err == nil {
 				m.api = ac
 			}
 			m.user = nil
 			m.likedIDs = map[int64]bool{}
+			m.songsCache = map[int64][]model.Song{}
 			m.dailyLoaded = false
 			m.fmLoaded = false
 			m.playlistsLoaded = false
@@ -483,10 +561,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.songsGen++
 			m.songsLoading = true
 			m.songsErr = nil
+			m.songsPlaylistID = 0
+			m.songsPlaylistEditable = false
+			m.songsPlaylistIsFav = false
 			m.songs.setItems(nil)
 			m.view = viewSongs
 			if wasSearch {
-				m.songsTitle = "搜索 “" + value + "”"
+				m.songsRawTitle = "搜索 “" + value + "”"
+				m.songsTitle = m.songsRawTitle
 				return m, searchSongs(m.api, value, m.songsGen)
 			}
 			id, kind := parseCollectionTarget(value)
@@ -496,7 +578,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setNotice("无法从输入中解析歌单/专辑 ID", true)
 				return m, nil
 			}
-			m.songsTitle = "打开 “" + value + "”"
+			m.songsRawTitle = "打开 “" + value + "”"
+			m.songsTitle = m.songsRawTitle
 			return m, loadCollection(m.api, id, kind, m.songsGen)
 		}
 		var cmd tea.Cmd
@@ -640,6 +723,8 @@ func (m Model) executeConfirm(c confirmPrompt) (tea.Model, tea.Cmd) {
 	switch c.kind {
 	case confirmDeletePlaylist:
 		return m, deletePlaylistCmd(m.api, c.id, c.label)
+	case confirmDeletePlaylistTrack:
+		return m, deletePlaylistTrackCmd(m.api, c.playlistID, c.id, c.label)
 	case confirmClearQueue:
 		return m, callCmd("clear", nil, "已清空队列")
 	}
@@ -667,6 +752,25 @@ func (m Model) handleDeleteKey() (tea.Model, tea.Cmd) {
 			kind:  confirmDeletePlaylist,
 			id:    pl.ID,
 			label: pl.Name,
+		}
+		return m, nil
+
+	case viewSongs:
+		it, ok := m.songs.selected()
+		if !ok || it.song == nil {
+			return m, nil
+		}
+		if !m.songsPlaylistEditable || m.songsPlaylistID == 0 {
+			return m, m.fail("只能从自己创建的歌单移除歌曲")
+		}
+		if !m.cfg.HasLogin() {
+			return m, m.fail("请先按 L 登录")
+		}
+		m.confirm = &confirmPrompt{
+			kind:       confirmDeletePlaylistTrack,
+			playlistID: m.songsPlaylistID,
+			id:         it.song.ID,
+			label:      it.song.Name,
 		}
 		return m, nil
 
@@ -699,6 +803,7 @@ func (m *Model) goBack() tea.Cmd {
 	switch m.view {
 	case viewSongs:
 		m.view = m.songsReturn
+		return m.enterView()
 	case viewHelp:
 		m.view = m.helpReturn
 	case viewPlaylists:
@@ -1024,6 +1129,15 @@ func (m *Model) refresh() tea.Cmd {
 			return loadUserPlaylists(m.api, m.user.ID)
 		}
 		return loadAccount(m.api)
+	case viewSongs:
+		if m.songsPlaylistID == 0 {
+			return nil
+		}
+		delete(m.songsCache, m.songsPlaylistID)
+		m.songsGen++
+		m.songsLoading = true
+		m.songsErr = nil
+		return loadRankSongs(m.api, model.Rank{ID: m.songsPlaylistID, Name: m.songsRawTitle}, m.songsGen)
 	case viewQueue:
 		m.queueLoading = true
 		m.queueErr = nil
@@ -1041,12 +1155,22 @@ func (m Model) enterSelected() (tea.Model, tea.Cmd) {
 		}
 		rank := *it.rank
 		m.songsReturn = viewRanks
-		m.songsTitle = rank.Name
-		m.songsGen++
-		m.songsLoading = true
+		m.songsRawTitle = rank.Name
+		m.songsPlaylistID = rank.ID
+		m.songsPlaylistEditable = false
+		m.songsPlaylistIsFav = false
 		m.songsErr = nil
-		m.songs.setItems(nil)
 		m.view = viewSongs
+		if cached, ok := m.songsCache[rank.ID]; ok {
+			m.songsLoading = false
+			m.songs.setItems(songItems(cached))
+			m.songsTitle = fmt.Sprintf("%s（%d 首）", rank.Name, len(cached))
+			return m, nil
+		}
+		m.songsGen++
+		m.songsTitle = rank.Name
+		m.songsLoading = true
+		m.songs.setItems(nil)
 		return m, loadRankSongs(m.api, rank, m.songsGen)
 
 	case viewSongs:
@@ -1080,12 +1204,22 @@ func (m Model) enterSelected() (tea.Model, tea.Cmd) {
 		}
 		pl := *it.playlist
 		m.songsReturn = viewPlaylists
-		m.songsTitle = pl.Name
-		m.songsGen++
-		m.songsLoading = true
+		m.songsRawTitle = pl.Name
+		m.songsPlaylistID = pl.ID
+		m.songsPlaylistEditable = m.user != nil && (pl.CreatorID == 0 || pl.CreatorID == m.user.ID)
+		m.songsPlaylistIsFav = m.playlists.cursor == 0 && strings.Contains(pl.Name, "喜欢的音乐")
 		m.songsErr = nil
-		m.songs.setItems(nil)
 		m.view = viewSongs
+		if cached, ok := m.songsCache[pl.ID]; ok {
+			m.songsLoading = false
+			m.songs.setItems(songItems(cached))
+			m.songsTitle = fmt.Sprintf("%s（%d 首）", pl.Name, len(cached))
+			return m, nil
+		}
+		m.songsGen++
+		m.songsTitle = pl.Name
+		m.songsLoading = true
+		m.songs.setItems(nil)
 		return m, loadRankSongs(m.api, model.Rank{ID: pl.ID, Name: pl.Name}, m.songsGen)
 
 	case viewQueue:
@@ -1325,7 +1459,11 @@ func (m Model) bodyLines(h int) []string {
 	case viewRanks:
 		return m.listBody("官方排行榜", &m.ranks, m.ranksLoading, m.ranksErr, h)
 	case viewSongs:
-		return m.listBody("← "+m.songsTitle, &m.songs, m.songsLoading, m.songsErr, h)
+		title := "← " + m.songsTitle
+		if m.songsPlaylistEditable {
+			title += " · d 移除歌曲"
+		}
+		return m.listBody(title, &m.songs, m.songsLoading, m.songsErr, h)
 	case viewQueue:
 		return m.listBody("播放队列（d 移除 · C 清空）", &m.queue, m.queueLoading, m.queueErr, h)
 	case viewLyrics:
@@ -1633,7 +1771,7 @@ var helpLines = []string{
 	"  ↑↓ / j k / g G  移动 · 顶部 / 底部（PgUp/PgDn 翻页）",
 	"  Tab / Shift+Tab 切换标签 · Esc 返回 · R 刷新",
 	"  / / o           搜索歌曲 · 打开歌单/专辑 ID 或链接",
-	"  d / C           删除自建歌单或队列歌曲（二次确认）· 清空队列",
+	"  d / C           删除自建歌单或歌单/队列歌曲（二次确认）· 清空队列",
 	"  L               扫码登录 / 重新登录",
 	"  q / Q           退出界面（后台继续）· 停止播放并退出",
 	"#鼠标",

@@ -124,6 +124,52 @@ func TestDeletePlaylistRequiresConfirmation(t *testing.T) {
 	}
 }
 
+func TestDeletePlaylistTrackRequiresConfirmation(t *testing.T) {
+	m := testModel()
+	m.user = &model.User{ID: 100, Nickname: "tester"}
+	m.view = viewSongs
+	m.songsPlaylistID = 55
+	m.songsPlaylistEditable = true
+	m.songsRawTitle = "我的歌单"
+	m.songsTitle = "我的歌单（2 首）"
+	m.songs.setItems(songItems([]model.Song{
+		{ID: 101, Name: "第一首"},
+		{ID: 102, Name: "第二首"},
+	}))
+
+	// Pressing 'd' prompts for secondary confirmation.
+	got, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	mm := got.(Model)
+	if mm.confirm == nil || mm.confirm.kind != confirmDeletePlaylistTrack || mm.confirm.playlistID != 55 || mm.confirm.id != 101 {
+		t.Fatalf("expected track delete confirmation, got %+v", mm.confirm)
+	}
+
+	// Pressing 'y' issues delete command.
+	got, cmd := mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	mm = got.(Model)
+	if mm.confirm != nil || cmd == nil {
+		t.Fatalf("expected delete track cmd on 'y', confirm=%+v cmd=%v", mm.confirm, cmd != nil)
+	}
+
+	// Handling deletePlaylistTrackMsg removes song in-place and updates count.
+	got, _ = mm.Update(deletePlaylistTrackMsg{playlistID: 55, songID: 101, text: "已从歌单移除「第一首」"})
+	mm = got.(Model)
+	if mm.songs.len() != 1 || mm.songs.items[0].song.ID != 102 {
+		t.Fatalf("expected only song 102 remaining, got len=%d", mm.songs.len())
+	}
+	if mm.songsTitle != "我的歌单（1 首）" {
+		t.Fatalf("songsTitle = %q, want 我的歌单（1 首）", mm.songsTitle)
+	}
+
+	// Non-editable list (e.g. rank) refuses deletion.
+	mm.songsPlaylistEditable = false
+	got, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	mm = got.(Model)
+	if mm.confirm != nil {
+		t.Fatal("should not confirm deleting from non-editable playlist")
+	}
+}
+
 func TestMouseListTabsAndControls(t *testing.T) {
 	m := testModel()
 	m.ranks.setItems([]item{

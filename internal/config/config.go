@@ -20,10 +20,12 @@ var Version = "0.2.0"
 
 // Config is the persistent user configuration.
 type Config struct {
-	Quality string            `json:"quality"`
-	Volume  int               `json:"volume"`
-	MPVPath string            `json:"mpv_path"`
-	Cookies map[string]string `json:"cookies,omitempty"`
+	Quality  string            `json:"quality"`
+	Volume   int               `json:"volume"`
+	MPVPath  string            `json:"mpv_path"`
+	UserID   int64             `json:"user_id,omitempty"`
+	Nickname string            `json:"nickname,omitempty"`
+	Cookies  map[string]string `json:"cookies,omitempty"`
 }
 
 // Dir returns the configuration directory.
@@ -175,9 +177,11 @@ func ValidQuality(q string) bool {
 // HasLogin reports whether a MUSIC_U cookie is present.
 func (c *Config) HasLogin() bool { return c.Cookies["MUSIC_U"] != "" }
 
-// ClearCookies removes all saved login cookies.
+// ClearCookies removes all saved login cookies and cached account metadata.
 func (c *Config) ClearCookies() {
 	c.Cookies = map[string]string{}
+	c.UserID = 0
+	c.Nickname = ""
 }
 
 // writeFileAtomic writes data to path via a temporary file and rename.

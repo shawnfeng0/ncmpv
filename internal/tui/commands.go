@@ -14,9 +14,9 @@ import (
 	"github.com/shawnfeng0/ncmpv/internal/model"
 )
 
-// apiMu serializes NetEase API requests because the underlying SDK stores
-// cookies in a single global CookieJar.
-var apiMu sync.Mutex
+// apiMu coordinates concurrent NetEase API calls against cookie-jar replacement.
+// Read calls run concurrently under RLock; login/client rebuilds use Lock.
+var apiMu sync.RWMutex
 
 type ranksMsg struct {
 	ranks []model.Rank
@@ -25,33 +25,34 @@ type ranksMsg struct {
 
 func loadRanks(ac *api.Client) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		ranks, err := ac.Ranks()
 		return ranksMsg{ranks: ranks, err: err}
 	}
 }
 
 type songsMsg struct {
-	title string
-	songs []model.Song
-	err   error
-	gen   int
+	playlistID int64
+	title      string
+	songs      []model.Song
+	err        error
+	gen        int
 }
 
 func loadRankSongs(ac *api.Client, rank model.Rank, gen int) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		songs, err := ac.PlaylistSongs(rank.ID)
-		return songsMsg{title: rank.Name, songs: songs, err: err, gen: gen}
+		return songsMsg{playlistID: rank.ID, title: rank.Name, songs: songs, err: err, gen: gen}
 	}
 }
 
 func searchSongs(ac *api.Client, keyword string, gen int) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		res, err := ac.Search(keyword, "song", 50, 0)
 		msg := songsMsg{title: "搜索 “" + keyword + "”", err: err, gen: gen}
 		if res != nil {
@@ -68,8 +69,8 @@ type dailyMsg struct {
 
 func loadDaily(ac *api.Client) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		songs, err := ac.DailySongs()
 		return dailyMsg{songs: songs, err: err}
 	}
@@ -82,8 +83,8 @@ type fmMsg struct {
 
 func loadFM(ac *api.Client) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		songs, err := ac.PersonalFM()
 		return fmMsg{songs: songs, err: err}
 	}
@@ -96,8 +97,8 @@ type playlistsMsg struct {
 
 func loadUserPlaylists(ac *api.Client, uid int64) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		pls, err := ac.UserPlaylists(uid)
 		return playlistsMsg{playlists: pls, err: err}
 	}
@@ -110,8 +111,8 @@ type likedIDsMsg struct {
 
 func loadLikedIDs(ac *api.Client, uid int64) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		ids, err := ac.LikedIDs(uid)
 		return likedIDsMsg{ids: ids, err: err}
 	}
@@ -119,8 +120,8 @@ func loadLikedIDs(ac *api.Client, uid int64) tea.Cmd {
 
 func loadCollection(ac *api.Client, id int64, kind string, gen int) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		switch kind {
 		case "album":
 			info, err := ac.Album(id)
@@ -133,11 +134,11 @@ func loadCollection(ac *api.Client, id int64, kind string, gen int) tea.Cmd {
 			if err != nil {
 				return songsMsg{title: "歌单", err: err, gen: gen}
 			}
-			return songsMsg{title: "歌单 · " + info.Name, songs: songs, gen: gen}
+			return songsMsg{playlistID: id, title: "歌单 · " + info.Name, songs: songs, gen: gen}
 		default:
 			info, songs, err := ac.Playlist(id)
 			if err == nil {
-				return songsMsg{title: "歌单 · " + info.Name, songs: songs, gen: gen}
+				return songsMsg{playlistID: id, title: "歌单 · " + info.Name, songs: songs, gen: gen}
 			}
 			firstErr := err
 			aInfo, aErr := ac.Album(id)
@@ -187,8 +188,8 @@ type lyricsMsg struct {
 
 func loadLyrics(ac *api.Client, songID int64) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		l, err := ac.Lyrics(songID)
 		msg := lyricsMsg{songID: songID, err: err}
 		if err == nil && l != nil {
@@ -205,8 +206,8 @@ type accountMsg struct {
 
 func loadAccount(ac *api.Client) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		u, err := ac.Account()
 		return accountMsg{user: u, err: err}
 	}
@@ -258,8 +259,8 @@ type likeMsg struct {
 
 func likeSongCmd(ac *api.Client, songID int64, like bool) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		err := ac.LikeSong(songID, like)
 		action := "已加入喜欢"
 		if !like {
@@ -277,13 +278,34 @@ type deletePlaylistMsg struct {
 
 func deletePlaylistCmd(ac *api.Client, plID int64, name string) tea.Cmd {
 	return func() tea.Msg {
-		apiMu.Lock()
-		defer apiMu.Unlock()
+		apiMu.RLock()
+		defer apiMu.RUnlock()
 		err := ac.DeletePlaylist(plID)
 		return deletePlaylistMsg{
 			plID: plID,
 			text: "已删除歌单「" + name + "」",
 			err:  err,
+		}
+	}
+}
+
+type deletePlaylistTrackMsg struct {
+	playlistID int64
+	songID     int64
+	text       string
+	err        error
+}
+
+func deletePlaylistTrackCmd(ac *api.Client, plID, songID int64, songName string) tea.Cmd {
+	return func() tea.Msg {
+		apiMu.RLock()
+		defer apiMu.RUnlock()
+		err := ac.DeletePlaylistTrack(plID, []int64{songID})
+		return deletePlaylistTrackMsg{
+			playlistID: plID,
+			songID:     songID,
+			text:       "已从歌单移除「" + songName + "」",
+			err:        err,
 		}
 	}
 }
