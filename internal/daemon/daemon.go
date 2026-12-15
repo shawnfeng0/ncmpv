@@ -357,6 +357,10 @@ func (d *Daemon) playFirstPlayableLocked(candidates []int) error {
 			continue
 		}
 		song := d.state.Queue[idx]
+		if song.NoCopyright {
+			lastErr = fmt.Errorf("%s 暂无版权", song.Label())
+			continue
+		}
 		// Without a login, VIP-only tracks (fee == 1) cannot be played.
 		if !cfg.HasLogin() && song.Fee == 1 {
 			lastErr = fmt.Errorf("%s 需要 VIP 或登录", song.Label())

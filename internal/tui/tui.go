@@ -1183,6 +1183,13 @@ func (m Model) enterSelected() (tea.Model, tea.Cmd) {
 		return m, loadRankSongs(m.api, rank, m.songsGen)
 
 	case viewSongs:
+		it, ok := m.songs.selected()
+		if !ok || it.song == nil {
+			return m, nil
+		}
+		if it.song.NoCopyright {
+			return m, m.fail("「" + it.song.Name + "」暂无版权，无法播放")
+		}
 		idx := songIndexAt(&m.songs, m.songs.cursor)
 		if idx < 0 {
 			return m, nil
@@ -1191,6 +1198,13 @@ func (m Model) enterSelected() (tea.Model, tea.Cmd) {
 		return m, playQueueCmd(m.songs.songsOf(), idx, false)
 
 	case viewDaily:
+		it, ok := m.daily.selected()
+		if !ok || it.song == nil {
+			return m, nil
+		}
+		if it.song.NoCopyright {
+			return m, m.fail("「" + it.song.Name + "」暂无版权，无法播放")
+		}
 		idx := songIndexAt(&m.daily, m.daily.cursor)
 		if idx < 0 {
 			return m, nil
@@ -1199,6 +1213,13 @@ func (m Model) enterSelected() (tea.Model, tea.Cmd) {
 		return m, playQueueCmd(m.daily.songsOf(), idx, false)
 
 	case viewFM:
+		it, ok := m.fm.selected()
+		if !ok || it.song == nil {
+			return m, nil
+		}
+		if it.song.NoCopyright {
+			return m, m.fail("「" + it.song.Name + "」暂无版权，无法播放")
+		}
 		idx := songIndexAt(&m.fm, m.fm.cursor)
 		if idx < 0 {
 			return m, nil
@@ -1536,6 +1557,9 @@ func (m Model) rowLine(l *list, idx int) string {
 	row := fitBoth(left, it.meta, m.width)
 	if idx == l.cursor {
 		return styleSelected.Render(row)
+	}
+	if it.song != nil && it.song.NoCopyright {
+		return styleDim.Render(row)
 	}
 	return row
 }

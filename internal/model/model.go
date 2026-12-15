@@ -23,27 +23,35 @@ type Album struct {
 
 // Song is a track returned by the NetEase API.
 type Song struct {
-	ID       int64    `json:"id"`
-	Name     string   `json:"name"`
-	Artists  []Artist `json:"artists"`
-	Album    Album    `json:"album"`
-	Duration int      `json:"duration"` // milliseconds
-	Fee      int      `json:"fee"`
+	ID          int64    `json:"id"`
+	Name        string   `json:"name"`
+	Artists     []Artist `json:"artists"`
+	Album       Album    `json:"album"`
+	Duration    int      `json:"duration"` // milliseconds
+	Fee         int      `json:"fee"`
+	NoCopyright bool     `json:"no_copyright,omitempty"`
 }
 
 // UnmarshalJSON accepts both the new (ar/al/dt) and legacy
 // (artists/album/duration) field names used by different endpoints.
 func (s *Song) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ID       int64    `json:"id"`
-		Name     string   `json:"name"`
-		Ar       []Artist `json:"ar"`
-		Artists  []Artist `json:"artists"`
-		Al       Album    `json:"al"`
-		Album    Album    `json:"album"`
-		Dt       int      `json:"dt"`
-		Duration int      `json:"duration"`
-		Fee      int      `json:"fee"`
+		ID              int64           `json:"id"`
+		Name            string          `json:"name"`
+		Ar              []Artist        `json:"ar"`
+		Artists         []Artist        `json:"artists"`
+		Al              Album           `json:"al"`
+		Album           Album           `json:"album"`
+		Dt              int             `json:"dt"`
+		Duration        int             `json:"duration"`
+		Fee             int             `json:"fee"`
+		NoCopyright     bool            `json:"no_copyright"`
+		NoCopyrightRcmd json.RawMessage `json:"noCopyrightRcmd"`
+		Privilege       *struct {
+			St int `json:"st"`
+			Pl int `json:"pl"`
+			Cp int `json:"cp"`
+		} `json:"privilege"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -63,6 +71,14 @@ func (s *Song) UnmarshalJSON(data []byte) error {
 		s.Duration = raw.Duration
 	}
 	s.Fee = raw.Fee
+	s.NoCopyright = raw.NoCopyright
+	if !s.NoCopyright {
+		if raw.Privilege != nil {
+			s.NoCopyright = raw.Privilege.St < 0 || (raw.Privilege.Pl == 0 && raw.Privilege.Cp == 0)
+		} else if len(raw.NoCopyrightRcmd) > 0 && string(raw.NoCopyrightRcmd) != "null" && raw.Fee != 1 {
+			s.NoCopyright = true
+		}
+	}
 	return nil
 }
 

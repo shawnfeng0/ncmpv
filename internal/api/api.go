@@ -237,6 +237,28 @@ func (c *Client) Ranks() ([]model.Rank, error) {
 	return resp.List, nil
 }
 
+type privilegeInfo struct {
+	ID int64 `json:"id"`
+	St int   `json:"st"`
+	Pl int   `json:"pl"`
+	Cp int   `json:"cp"`
+}
+
+func applyPrivileges(songs []model.Song, privs []privilegeInfo) {
+	if len(songs) == 0 || len(privs) == 0 {
+		return
+	}
+	byID := make(map[int64]privilegeInfo, len(privs))
+	for _, p := range privs {
+		byID[p.ID] = p
+	}
+	for i := range songs {
+		if p, ok := byID[songs[i].ID]; ok {
+			songs[i].NoCopyright = p.St < 0 || (p.Pl == 0 && p.Cp == 0)
+		}
+	}
+}
+
 // PlaylistSongs returns all songs of a playlist (or toplist).
 func (c *Client) PlaylistSongs(id int64) ([]model.Song, error) {
 	svc := service.PlaylistTrackAllService{Id: strconv.FormatInt(id, 10)}
@@ -246,14 +268,17 @@ func (c *Client) PlaylistSongs(id int64) ([]model.Song, error) {
 		Playlist struct {
 			Tracks []model.Song `json:"tracks"`
 		} `json:"playlist"`
+		Privileges []privilegeInfo `json:"privileges"`
 	}
 	if err := parse(code, body, &resp); err != nil {
 		return nil, err
 	}
-	if len(resp.Songs) > 0 {
-		return resp.Songs, nil
+	songs := resp.Songs
+	if len(songs) == 0 {
+		songs = resp.Playlist.Tracks
 	}
-	return resp.Playlist.Tracks, nil
+	applyPrivileges(songs, resp.Privileges)
+	return songs, nil
 }
 
 // Playlist returns playlist metadata and its songs.
@@ -271,6 +296,7 @@ func (c *Client) Playlist(id int64) (*model.Playlist, []model.Song, error) {
 			} `json:"creator"`
 			Tracks []model.Song `json:"tracks"`
 		} `json:"playlist"`
+		Privileges []privilegeInfo `json:"privileges"`
 	}
 	if err := parse(code, body, &resp); err != nil {
 		return nil, nil, err
@@ -286,6 +312,8 @@ func (c *Client) Playlist(id int64) (*model.Playlist, []model.Song, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+	} else {
+		applyPrivileges(songs, resp.Privileges)
 	}
 	return p, songs, nil
 }
@@ -326,11 +354,13 @@ func (c *Client) SongDetail(ids []int64) ([]model.Song, error) {
 	svc := service.SongDetailService{Ids: strings.Join(strs, ",")}
 	code, body := svc.SongDetail()
 	var resp struct {
-		Songs []model.Song `json:"songs"`
+		Songs      []model.Song    `json:"songs"`
+		Privileges []privilegeInfo `json:"privileges"`
 	}
 	if err := parse(code, body, &resp); err != nil {
 		return nil, err
 	}
+	applyPrivileges(resp.Songs, resp.Privileges)
 	return resp.Songs, nil
 }
 
@@ -511,14 +541,17 @@ func (c *Client) songURLsRaw(ids []int64, quality string) (map[int64]SongURL, ma
 	for i, id := range ids {
 		strs[i] = strconv.FormatInt(id, 10)
 	}
-	svc := service.SongUrlV1Service{
-		ID:    strings.Join(strs, ","),
-		Level: service.SongQualityLevel(quality),
+	// Passing the "os=pc" cookie is required by NetEase's v1 endpoint for
+	// Black Vinyl VIP (fee == 1) tracks; without it, VIP songs fail with -110.
+	data := map[string]string{
+		"ids":        "[" + strings.Join(strs, ",") + "]",
+		"level":      quality,
+		"encodeType": "flac",
 	}
-	code, body, err := svc.SongUrl()
-	if err != nil {
-		return nil, nil, err
-	}
+	code, body, _ := util.CreateRequest("POST", "https://music.163.com/weapi/song/enhance/player/url/v1", data, &util.Options{
+		Crypto:  "weapi",
+		Cookies: []*http.Cookie{{Name: "os", Value: "pc"}},
+	})
 	var resp struct {
 		Data []struct {
 			ID            int64           `json:"id"`

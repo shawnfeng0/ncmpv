@@ -195,6 +195,29 @@ func TestDeletePlaylistTrackRequiresConfirmation(t *testing.T) {
 	}
 }
 
+func TestNoCopyrightSongMarkedAndBlocked(t *testing.T) {
+	m := testModel()
+	m.view = viewSongs
+	m.songs.setItems(songItems([]model.Song{
+		{ID: 1, Name: "下架歌曲", Artists: []model.Artist{{Name: "某歌手"}}, Duration: 180000, NoCopyright: true},
+		{ID: 2, Name: "正常歌曲", Artists: []model.Artist{{Name: "某歌手"}}, Duration: 180000, NoCopyright: false},
+	}))
+
+	if !strings.Contains(m.songs.items[0].meta, "[无版权]") {
+		t.Fatalf("expected [无版权] tag in meta, got %q", m.songs.items[0].meta)
+	}
+	if strings.Contains(m.songs.items[1].meta, "[无版权]") {
+		t.Fatalf("unexpected [无版权] tag on playable song: %q", m.songs.items[1].meta)
+	}
+
+	// Pressing Enter on a no-copyright song shows error notice instead of playing.
+	got, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	mm := got.(Model)
+	if cmd != nil || !mm.noticeErr || !strings.Contains(mm.notice, "暂无版权") {
+		t.Fatalf("expected no-copyright error notice, cmd=%v notice=%q err=%v", cmd != nil, mm.notice, mm.noticeErr)
+	}
+}
+
 func TestMouseListTabsAndControls(t *testing.T) {
 	m := testModel()
 	m.ranks.setItems([]item{

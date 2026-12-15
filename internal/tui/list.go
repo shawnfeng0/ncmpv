@@ -121,9 +121,13 @@ func songItems(songs []model.Song) []item {
 	items := make([]item, 0, len(songs))
 	for i := range songs {
 		s := songs[i]
+		meta := fmt.Sprintf("%s · %s", s.ArtistNames(), s.DurationText())
+		if s.NoCopyright {
+			meta = "[无版权] " + meta
+		}
 		items = append(items, item{
 			title: s.Name,
-			meta:  fmt.Sprintf("%s · %s", s.ArtistNames(), s.DurationText()),
+			meta:  meta,
 			song:  &s,
 		})
 	}
