@@ -1,4 +1,4 @@
-// Package api wraps the NetEase Cloud Music API used by ncmpv.
+// Package api implements a native Go client for the NetEase Cloud Music weapi.
 package api
 
 import (
@@ -10,9 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-
-	"github.com/go-musicfox/netease-music/service"
-	"github.com/go-musicfox/netease-music/util"
+	"time"
 
 	"github.com/shawnfeng0/ncmpv/internal/config"
 	"github.com/shawnfeng0/ncmpv/internal/model"
@@ -23,31 +21,44 @@ const musicHost = "https://music.163.com"
 // ErrNeedLogin is returned when the API requires a valid login cookie.
 var ErrNeedLogin = errors.New("需要登录：请按 L 扫码登录或运行 ncmpv login")
 
-// Client talks to the NetEase API using a cookie jar.
+// Client talks to the NetEase weapi using an isolated HTTP client and cookie jar.
 type Client struct {
-	cfg *config.Config
-	jar http.CookieJar
+	cfg  *config.Config
+	jar  http.CookieJar
+	http *http.Client
 }
 
-// New creates a client and installs its cookie jar for the netease-music package.
+// New creates a client initialized with cookies from cfg.
 func New(cfg *config.Config) (*Client, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
 	}
 	target, _ := url.Parse(musicHost)
+	cookies := []*http.Cookie{
+		// os=pc ensures NetEase's v1 stream URL endpoint honors VIP privileges.
+		{Name: "os", Value: "pc", Path: "/"},
+		{Name: "appver", Value: "3.0.18.203152", Path: "/"},
+	}
 	for name, value := range cfg.Cookies {
 		if value == "" {
 			continue
 		}
-		jar.SetCookies(target, []*http.Cookie{{
+		cookies = append(cookies, &http.Cookie{
 			Name:  name,
 			Value: value,
 			Path:  "/",
-		}})
+		})
 	}
-	util.SetGlobalCookieJar(jar)
-	return &Client{cfg: cfg, jar: jar}, nil
+	jar.SetCookies(target, cookies)
+	return &Client{
+		cfg: cfg,
+		jar: jar,
+		http: &http.Client{
+			Jar:     jar,
+			Timeout: 20 * time.Second,
+		},
+	}, nil
 }
 
 // SaveCookies persists all cookies currently held by the jar.
@@ -55,9 +66,10 @@ func (c *Client) SaveCookies() error {
 	target, _ := url.Parse(musicHost)
 	cookies := map[string]string{}
 	for _, ck := range c.jar.Cookies(target) {
-		if ck.Value != "" {
-			cookies[ck.Name] = ck.Value
+		if ck.Value == "" || ck.Name == "os" || ck.Name == "appver" {
+			continue
 		}
+		cookies[ck.Name] = ck.Value
 	}
 	if len(cookies) == 0 {
 		return nil
@@ -73,7 +85,7 @@ func (c *Client) SaveCookies() error {
 
 // ImportCookieString imports a raw "MUSIC_U=...; __csrf=..." cookie string.
 func (c *Client) ImportCookieString(raw string) error {
-	cookies := util.ParseCookieString(raw)
+	cookies := parseCookieString(raw)
 	if len(cookies) == 0 {
 		return errors.New("cookie 格式不正确，应形如 MUSIC_U=xxx; __csrf=yyy")
 	}
@@ -84,14 +96,13 @@ func (c *Client) ImportCookieString(raw string) error {
 	for name, value := range cookies {
 		c.jar.SetCookies(target, []*http.Cookie{{Name: name, Value: value, Path: "/"}})
 	}
-	util.SetGlobalCookieJar(c.jar)
 	return c.SaveCookies()
 }
 
 // parse validates the HTTP status and the "code" field of a response body.
-func parse(code float64, body []byte, out any) error {
-	if int(code) != http.StatusOK {
-		return fmt.Errorf("网易云接口 HTTP %v", code)
+func parse(code int, body []byte, out any) error {
+	if code != http.StatusOK {
+		return fmt.Errorf("网易云接口 HTTP %d", code)
 	}
 	var env struct {
 		Code    int    `json:"code"`
@@ -124,9 +135,14 @@ func parse(code float64, body []byte, out any) error {
 
 // Account returns the currently logged-in user.
 func (c *Client) Account() (*model.User, error) {
-	svc := service.UserAccountService{}
-	code, body := svc.AccountInfo()
+	code, body, err := c.postWeapi("/weapi/nuser/account/get", nil)
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
+		Account *struct {
+			VipType int `json:"vipType"`
+		} `json:"account"`
 		Profile *struct {
 			UserID    int64  `json:"userId"`
 			Nickname  string `json:"nickname"`
@@ -140,27 +156,30 @@ func (c *Client) Account() (*model.User, error) {
 	if resp.Profile == nil || resp.Profile.UserID == 0 {
 		return nil, ErrNeedLogin
 	}
+	vip := resp.Profile.VipType != 0
+	if resp.Account != nil && resp.Account.VipType != 0 {
+		vip = true
+	}
 	return &model.User{
 		ID:       resp.Profile.UserID,
 		Nickname: resp.Profile.Nickname,
 		Avatar:   resp.Profile.AvatarURL,
-		VIP:      resp.Profile.VipType != 0,
+		VIP:      vip,
 	}, nil
 }
 
-// searchType maps friendly names to the NetEase search type numbers.
-func searchType(name string) (string, error) {
+func searchType(name string) (int, error) {
 	switch strings.ToLower(name) {
 	case "", "song", "songs":
-		return "1", nil
+		return 1, nil
 	case "album", "albums":
-		return "10", nil
+		return 10, nil
 	case "artist", "artists":
-		return "100", nil
+		return 100, nil
 	case "playlist", "playlists":
-		return "1000", nil
+		return 1000, nil
 	}
-	return "", fmt.Errorf("不支持的搜索类型 %q（可选 song/album/artist/playlist）", name)
+	return 0, fmt.Errorf("不支持的搜索类型 %q（可选 song/album/artist/playlist）", name)
 }
 
 // Search searches songs, albums, artists or playlists.
@@ -172,13 +191,16 @@ func (c *Client) Search(keyword, typ string, limit, offset int) (*model.SearchRe
 	if limit <= 0 {
 		limit = 20
 	}
-	svc := service.SearchService{
-		S:      keyword,
-		Type:   t,
-		Limit:  strconv.Itoa(limit),
-		Offset: strconv.Itoa(offset),
+	code, body, err := c.postWeapi("/weapi/cloudsearch/get/web", map[string]any{
+		"s":      keyword,
+		"type":   t,
+		"limit":  limit,
+		"offset": offset,
+		"total":  true,
+	})
+	if err != nil {
+		return nil, err
 	}
-	code, body := svc.Search()
 	var resp struct {
 		Result struct {
 			Songs  []model.Song `json:"songs"`
@@ -226,8 +248,10 @@ func (c *Client) Search(keyword, typ string, limit, offset int) (*model.SearchRe
 
 // Ranks returns all official toplists.
 func (c *Client) Ranks() ([]model.Rank, error) {
-	svc := service.ToplistDetailService{}
-	code, body := svc.ToplistDetail()
+	code, body, err := c.postWeapi("/weapi/toplist/detail", nil)
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
 		List []model.Rank `json:"list"`
 	}
@@ -259,32 +283,23 @@ func applyPrivileges(songs []model.Song, privs []privilegeInfo) {
 	}
 }
 
-// PlaylistSongs returns all songs of a playlist (or toplist).
+// PlaylistSongs returns all songs of a playlist (or toplist), fetching full
+// track details when a playlist exceeds the initial detail response size.
 func (c *Client) PlaylistSongs(id int64) ([]model.Song, error) {
-	svc := service.PlaylistTrackAllService{Id: strconv.FormatInt(id, 10)}
-	code, body := svc.AllTracks()
-	var resp struct {
-		Songs    []model.Song `json:"songs"`
-		Playlist struct {
-			Tracks []model.Song `json:"tracks"`
-		} `json:"playlist"`
-		Privileges []privilegeInfo `json:"privileges"`
-	}
-	if err := parse(code, body, &resp); err != nil {
-		return nil, err
-	}
-	songs := resp.Songs
-	if len(songs) == 0 {
-		songs = resp.Playlist.Tracks
-	}
-	applyPrivileges(songs, resp.Privileges)
-	return songs, nil
+	_, songs, err := c.Playlist(id)
+	return songs, err
 }
 
-// Playlist returns playlist metadata and its songs.
+// Playlist returns playlist metadata and all of its songs.
 func (c *Client) Playlist(id int64) (*model.Playlist, []model.Song, error) {
-	svc := service.PlaylistDetailService{Id: strconv.FormatInt(id, 10), S: "0"}
-	code, body := svc.PlaylistDetail()
+	code, body, err := c.postWeapi("/weapi/v6/playlist/detail", map[string]any{
+		"id": id,
+		"n":  100000,
+		"s":  0,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
 	var resp struct {
 		Playlist struct {
 			ID         int64  `json:"id"`
@@ -292,9 +307,13 @@ func (c *Client) Playlist(id int64) (*model.Playlist, []model.Song, error) {
 			CoverImg   string `json:"coverImgUrl"`
 			TrackCount int    `json:"trackCount"`
 			Creator    struct {
+				UserID   int64  `json:"userId"`
 				Nickname string `json:"nickname"`
 			} `json:"creator"`
-			Tracks []model.Song `json:"tracks"`
+			Tracks   []model.Song `json:"tracks"`
+			TrackIDs []struct {
+				ID int64 `json:"id"`
+			} `json:"trackIds"`
 		} `json:"playlist"`
 		Privileges []privilegeInfo `json:"privileges"`
 	}
@@ -302,26 +321,50 @@ func (c *Client) Playlist(id int64) (*model.Playlist, []model.Song, error) {
 		return nil, nil, err
 	}
 	p := &model.Playlist{
-		ID: resp.Playlist.ID, Name: resp.Playlist.Name, Cover: resp.Playlist.CoverImg,
-		TrackCount: resp.Playlist.TrackCount, Creator: resp.Playlist.Creator.Nickname,
+		ID:         resp.Playlist.ID,
+		Name:       resp.Playlist.Name,
+		Cover:      resp.Playlist.CoverImg,
+		TrackCount: resp.Playlist.TrackCount,
+		Creator:    resp.Playlist.Creator.Nickname,
+		CreatorID:  resp.Playlist.Creator.UserID,
 	}
 	songs := resp.Playlist.Tracks
-	if len(songs) == 0 && p.TrackCount > 0 {
-		var err error
-		songs, err = c.PlaylistSongs(id)
-		if err != nil {
-			return nil, nil, err
+	applyPrivileges(songs, resp.Privileges)
+
+	// NetEase caps inline tracks at 1000; fetch any remaining trackIds in batches.
+	if len(resp.Playlist.TrackIDs) > len(songs) {
+		have := make(map[int64]bool, len(songs))
+		for _, s := range songs {
+			have[s.ID] = true
 		}
-	} else {
-		applyPrivileges(songs, resp.Privileges)
+		var missing []int64
+		for _, tid := range resp.Playlist.TrackIDs {
+			if !have[tid.ID] {
+				missing = append(missing, tid.ID)
+			}
+		}
+		const chunkSize = 500
+		for i := 0; i < len(missing); i += chunkSize {
+			end := i + chunkSize
+			if end > len(missing) {
+				end = len(missing)
+			}
+			extra, err := c.SongDetail(missing[i:end])
+			if err != nil {
+				break
+			}
+			songs = append(songs, extra...)
+		}
 	}
 	return p, songs, nil
 }
 
 // Album returns album metadata and its songs.
 func (c *Client) Album(id int64) (*model.AlbumInfo, error) {
-	svc := service.AlbumService{ID: strconv.FormatInt(id, 10)}
-	code, body := svc.Album()
+	code, body, err := c.postWeapi(fmt.Sprintf("/weapi/v1/album/%d", id), nil)
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
 		Album struct {
 			ID     int64  `json:"id"`
@@ -347,12 +390,23 @@ func (c *Client) SongDetail(ids []int64) ([]model.Song, error) {
 	if len(ids) == 0 {
 		return nil, errors.New("歌曲 ID 不能为空")
 	}
-	strs := make([]string, len(ids))
-	for i, id := range ids {
-		strs[i] = strconv.FormatInt(id, 10)
+	type idObj struct {
+		ID int64 `json:"id"`
 	}
-	svc := service.SongDetailService{Ids: strings.Join(strs, ",")}
-	code, body := svc.SongDetail()
+	objs := make([]idObj, len(ids))
+	for i, id := range ids {
+		objs[i] = idObj{ID: id}
+	}
+	cJSON, err := json.Marshal(objs)
+	if err != nil {
+		return nil, err
+	}
+	code, body, err := c.postWeapi("/weapi/v3/song/detail", map[string]any{
+		"c": string(cJSON),
+	})
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
 		Songs      []model.Song    `json:"songs"`
 		Privileges []privilegeInfo `json:"privileges"`
@@ -366,8 +420,10 @@ func (c *Client) SongDetail(ids []int64) ([]model.Song, error) {
 
 // DailySongs returns the daily recommendation list.
 func (c *Client) DailySongs() ([]model.Song, error) {
-	svc := service.RecommendSongsService{}
-	code, body := svc.RecommendSongs()
+	code, body, err := c.postWeapi("/weapi/v3/discovery/recommend/songs", nil)
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
 		Data struct {
 			DailySongs []model.Song `json:"dailySongs"`
@@ -385,12 +441,15 @@ func (c *Client) UserPlaylists(uid int64) ([]model.Playlist, error) {
 	const maxItems = 500
 	var out []model.Playlist
 	for offset := 0; offset < maxItems; offset += pageSize {
-		svc := service.UserPlaylistService{
-			Uid:    strconv.FormatInt(uid, 10),
-			Limit:  strconv.Itoa(pageSize),
-			Offset: strconv.Itoa(offset),
+		code, body, err := c.postWeapi("/weapi/user/playlist", map[string]any{
+			"uid":          uid,
+			"limit":        pageSize,
+			"offset":       offset,
+			"includeVideo": true,
+		})
+		if err != nil {
+			return nil, err
 		}
-		code, body := svc.UserPlaylist()
 		var resp struct {
 			More     bool `json:"more"`
 			Playlist []struct {
@@ -426,10 +485,12 @@ func (c *Client) UserPlaylists(uid int64) ([]model.Playlist, error) {
 
 // LikedIDs returns the set of song IDs liked by user uid.
 func (c *Client) LikedIDs(uid int64) (map[int64]bool, error) {
-	svc := service.LikeListService{
-		UID: strconv.FormatInt(uid, 10),
+	code, body, err := c.postWeapi("/weapi/song/like/get", map[string]any{
+		"uid": uid,
+	})
+	if err != nil {
+		return nil, err
 	}
-	code, body := svc.LikeList()
 	var resp struct {
 		IDs []int64 `json:"ids"`
 	}
@@ -445,41 +506,49 @@ func (c *Client) LikedIDs(uid int64) (map[int64]bool, error) {
 
 // LikeSong marks a song as liked or unliked.
 func (c *Client) LikeSong(id int64, like bool) error {
-	svc := service.LikeService{
-		ID: strconv.FormatInt(id, 10),
-		L:  strconv.FormatBool(like),
+	code, body, err := c.postWeapi("/weapi/radio/like", map[string]any{
+		"trackId": id,
+		"alg":     "itembased",
+		"time":    3,
+		"like":    like,
+	})
+	if err != nil {
+		return err
 	}
-	code, body := svc.Like()
 	return parse(code, body, nil)
 }
 
 // DeletePlaylist deletes a user playlist by ID.
 func (c *Client) DeletePlaylist(id int64) error {
-	svc := service.PlaylistDeleteService{
-		ID: strconv.FormatInt(id, 10),
+	code, body, err := c.postWeapi("/weapi/playlist/remove", map[string]any{
+		"ids": fmt.Sprintf("[%d]", id),
+	})
+	if err != nil {
+		return err
 	}
-	code, body := svc.PlaylistDelete()
 	return parse(code, body, nil)
 }
 
 // DeletePlaylistTrack removes songs from a playlist.
 func (c *Client) DeletePlaylistTrack(playlistID int64, songIDs []int64) error {
-	sIDs := make([]string, len(songIDs))
-	for i, id := range songIDs {
-		sIDs[i] = strconv.FormatInt(id, 10)
+	code, body, err := c.postWeapi("/weapi/playlist/manipulate/tracks", map[string]any{
+		"op":       "del",
+		"pid":      playlistID,
+		"trackIds": formatJSONIDs(songIDs),
+		"imme":     "true",
+	})
+	if err != nil {
+		return err
 	}
-	svc := service.PlaylistTrackDeleteService{
-		Id:      strconv.FormatInt(playlistID, 10),
-		SongIds: sIDs,
-	}
-	code, body := svc.DeleteTracks()
 	return parse(code, body, nil)
 }
 
 // PersonalFM returns recommendations from Personal FM.
 func (c *Client) PersonalFM() ([]model.Song, error) {
-	svc := service.PersonalFmService{}
-	code, body := svc.PersonalFm()
+	code, body, err := c.postWeapi("/weapi/v1/radio/get", nil)
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
 		Data []model.Song `json:"data"`
 	}
@@ -489,6 +558,7 @@ func (c *Client) PersonalFM() ([]model.Song, error) {
 	return resp.Data, nil
 }
 
+// SongURL is a playable stream URL.
 type SongURL struct {
 	URL   string
 	Level string
@@ -509,8 +579,6 @@ func (c *Client) SongURL(id int64, quality string) (SongURL, error) {
 	if u, ok := urls[id]; ok {
 		return u, nil
 	}
-	// Only fall back to standard if NetEase didn't explicitly reject the track
-	// (e.g. code -110 copyright / 404 unavailable).
 	if code := codes[id]; (code == 0 || code == 200) && quality != "standard" {
 		if fbURLs, _, fbErr := c.songURLsRaw([]int64{id}, "standard"); fbErr == nil {
 			if u, ok := fbURLs[id]; ok {
@@ -537,21 +605,14 @@ func (c *Client) SongURLs(ids []int64, quality string) (map[int64]SongURL, error
 }
 
 func (c *Client) songURLsRaw(ids []int64, quality string) (map[int64]SongURL, map[int64]int, error) {
-	strs := make([]string, len(ids))
-	for i, id := range ids {
-		strs[i] = strconv.FormatInt(id, 10)
-	}
-	// Passing the "os=pc" cookie is required by NetEase's v1 endpoint for
-	// Black Vinyl VIP (fee == 1) tracks; without it, VIP songs fail with -110.
-	data := map[string]string{
-		"ids":        "[" + strings.Join(strs, ",") + "]",
+	code, body, err := c.postWeapi("/weapi/song/enhance/player/url/v1", map[string]any{
+		"ids":        formatJSONIDs(ids),
 		"level":      quality,
 		"encodeType": "flac",
-	}
-	code, body, _ := util.CreateRequest("POST", "https://music.163.com/weapi/song/enhance/player/url/v1", data, &util.Options{
-		Crypto:  "weapi",
-		Cookies: []*http.Cookie{{Name: "os", Value: "pc"}},
 	})
+	if err != nil {
+		return nil, nil, err
+	}
 	var resp struct {
 		Data []struct {
 			ID            int64           `json:"id"`
@@ -583,8 +644,15 @@ func (c *Client) songURLsRaw(ids []int64, quality string) (map[int64]SongURL, ma
 
 // Lyrics returns the original and translated lyrics of a song.
 func (c *Client) Lyrics(id int64) (*model.Lyrics, error) {
-	svc := service.LyricService{ID: strconv.FormatInt(id, 10)}
-	code, body := svc.Lyric()
+	code, body, err := c.postWeapi("/weapi/song/lyric", map[string]any{
+		"id": strconv.FormatInt(id, 10),
+		"lv": -1,
+		"tv": -1,
+		"kv": -1,
+	})
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
 		LRC struct {
 			Lyric string `json:"lyric"`
@@ -602,34 +670,46 @@ func (c *Client) Lyrics(id int64) (*model.Lyrics, error) {
 // QRLogin is a pending QR-code login session.
 type QRLogin struct {
 	URL string
-	svc *service.LoginQRService
+	key string
+	ac  *Client
 }
 
 // NewQRLogin creates a QR login session and returns the URL to encode.
 func (c *Client) NewQRLogin() (*QRLogin, error) {
-	svc := &service.LoginQRService{}
-	code, body, qrURL, err := svc.GetKey()
+	code, body, err := c.postWeapi("/weapi/login/qrcode/unikey", map[string]any{
+		"type": 1,
+	})
 	if err != nil {
 		return nil, err
 	}
-	if err := parse(code, body, nil); err != nil {
+	var resp struct {
+		Unikey string `json:"unikey"`
+	}
+	if err := parse(code, body, &resp); err != nil {
 		return nil, err
 	}
-	if qrURL == "" {
+	if resp.Unikey == "" {
 		return nil, errors.New("无法生成登录二维码")
 	}
-	return &QRLogin{URL: qrURL, svc: svc}, nil
+	return &QRLogin{
+		URL: "https://music.163.com/login?codekey=" + url.QueryEscape(resp.Unikey),
+		key: resp.Unikey,
+		ac:  c,
+	}, nil
 }
 
 // Check polls the QR login status. Codes: 800 expired, 801 waiting,
 // 802 scanned but not confirmed, 803 success.
 func (q *QRLogin) Check() (int, error) {
-	code, body, err := q.svc.CheckQR()
+	code, body, err := q.ac.postWeapi("/weapi/login/qrcode/client/login", map[string]any{
+		"type": 1,
+		"key":  q.key,
+	})
 	if err != nil {
 		return 0, err
 	}
-	if int(code) != http.StatusOK && int(code) != 800 && int(code) != 801 && int(code) != 802 && int(code) != 803 {
-		return 0, fmt.Errorf("网易云登录接口 HTTP %v", code)
+	if code != http.StatusOK && code != 800 && code != 801 && code != 802 && code != 803 {
+		return 0, fmt.Errorf("网易云登录接口 HTTP %d", code)
 	}
 	var resp struct {
 		Code int `json:"code"`

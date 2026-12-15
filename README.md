@@ -136,8 +136,9 @@ NCMPV_MPV_AO=pipewire   # 透传给 mpv 的 --ao 参数
 
 ## 鸣谢与许可证
 
-- 网易云音乐协议层使用 [go-musicfox/netease-music](https://github.com/go-musicfox/netease-music)（MIT License）。
 - 终端界面基于 [Charmbracelet](https://charm.sh/) 的 `bubbletea`、`bubbles`、`lipgloss` 构建（MIT License）。
+- 桌面多媒体集成基于 [godbus/dbus](https://github.com/godbus/dbus)（BSD-2-Clause）。
 - 音频播放后端基于 [mpv](https://mpv.io/)。
+- 网易云音乐 `weapi` 客户端采用纯 Go 标准库实现，无 GPL 传递依赖。
 
-本项目依据 [GNU General Public License v3.0](LICENSE) 开源。
+本项目依据 [MIT License](LICENSE) 开源。

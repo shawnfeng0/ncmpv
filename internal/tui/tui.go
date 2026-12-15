@@ -462,10 +462,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if cfg, err := config.Load(); err == nil {
 			m.cfg = cfg
-			apiMu.Lock()
-			ac, err := api.New(cfg)
-			apiMu.Unlock()
-			if err == nil {
+			if ac, err := api.New(cfg); err == nil {
 				m.api = ac
 			}
 			m.user = nil
